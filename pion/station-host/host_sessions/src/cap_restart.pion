@@ -69,7 +69,8 @@ fn restore_cap_waits(db : sql_db::Db, owner : TurnOwner, handed : Map[String, (I
     }
     // (not read now, there may be something: a chat told that it waits keeps its place, or it would be told so again)
     let (owed, said) = (leader_owed(db, key), has_pending_delivery_checked(db, key))
-    let unread = owed is Err(_) || said is Err(_)
+    // (the same while the store has yet to note what its agent has: `can_give` says no till then, owed_given.pion)
+    let unread = owed is Err(_) || said is Err(_) || owner.failover.owed.owes_given(key)
     // (but for what is held for this very wait: that goes on by itself)
     if (unread || owed is Ok(true) || can_give(db, owner, key)) && !held_for_retry_wait(db, owner, key) && cap_takes_place(due, said is Ok(true)) {
       // (let past that cap by a person: it waits for no room, only for its account's login)
