@@ -94,8 +94,8 @@ pub let WAL_ROW_BYTES : Int64 = 512L
 /// A WAL file this large on disk as the database opens may hold frames a process that ended never checkpointed.
 pub let WAL_INHERITED_MIN_BYTES : Int64 = 8388608L
 
-/// What such a handle starts owing: enough for one quiet checkpoint when the app is next idle or hidden, never one at
-/// once on a cold start.
+/// What such a handle starts owing: enough for one quiet checkpoint when the app is next idle or hidden (without the
+/// WAL worker); when the WAL worker attaches on open, it wakes asynchronously without blocking open.
 pub let WAL_INHERITED_SEED_BYTES : Int64 = 4194304L
 
 fn Sql::made(sh : shell::Shell, id : Int, temporary : Bool, use_native : Bool) -> Sql {
