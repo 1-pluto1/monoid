@@ -56,7 +56,7 @@ pub fn ClientCore::keep_missing_overview_fits(self : ClientCore, workspace : Str
     "," + (if split { store::overview_profiles_sql(self.db) } else { "NULL" }) +
     " FROM json_each(?1) AS a CROSS JOIN station s ON s.address=a.value AND s.kind='overview'"
     let keys = base_codec::json_stringify(base_codec::json_arr(need_fit))
-    let clock = present::PresentClock::{ now: 0L, offset_min: 0, lang: "zh", origin: "" }
+    let clock = fit_clock(self.lang)
     // Stream one overview at a time so merged JSON strings are freed before reading the next row.
     if self.db.query_each(fill, [sql::SqlParam::Text(keys)], fn(r : sql::SqlRow) -> Bool {
       let addr = r.col_text(0)
