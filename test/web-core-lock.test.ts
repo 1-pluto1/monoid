@@ -1,21 +1,26 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import test, { type TestContext } from "node:test";
 import { runInNewContext } from "node:vm";
 import { createRetryableLoader } from "../web/src/app/boot-fetch.ts";
+import { CoreDownloadError, CoreWasmError } from "../web/src/core/core-split.ts";
 import { CoreWordsError, loadCoreWords } from "../web/src/core/pion-words.ts";
 
 // Run the worker in a separate realm per tab. Supply its imports and Vite's build flags here.
 const source = (name: string) => readFileSync(new URL(`../web/src/core/${name}.ts`, import.meta.url), "utf8");
+const catalog = "en 1\n\x1ehello\x1fHello\x1f";
+const catalogHash = createHash("sha256").update(catalog).digest("hex");
 const worker = stripTypeScriptTypes(source("worker")
+  .replace(/^import .* from "\.\/wasm-assets\.ts";$/m, () => source("wasm-assets").replaceAll("export ", ""))
   .replace(/^import .* from "\.\/worker-page\.ts";$/m, () => source("worker-page").replaceAll("export ", ""))
   .replace(/^import .*$/gm, "").replaceAll("import.meta.env.DEV", "false"));
 const settled = () => new Promise<void>((resolve) => setImmediate(resolve));
 const coreLock = "stillfail-core";
 const guardLock = "stillfail-core-takeover";
 
-function origin(t: TestContext) {
+function origin(t: TestContext, splitHashes: Record<string, string> = {}) {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const steals: string[] = [];
   const tabs = new Map<string, Promise<void>>();
@@ -40,9 +45,9 @@ function origin(t: TestContext) {
     const start = Promise.withResolvers<void>(), lifetime = Promise.withResolvers<void>();
     const tab = Promise.withResolvers<void>(), disconnected: number[] = [];
     const tabWatches = new Map<string, PromiseWithResolvers<void>[]>();
-    let connectCalls = 0, stopCalls = 0, scopeClosed = false;
+    let connectCalls = 0, stopCalls = 0, warmCalls = 0, scopeClosed = false;
     let boot: {
-      urls: { wasmUrl: string };
+      urls: { wasmUrl: string; coldUrl?: string };
       wordHashes: Record<string, string>;
       onFatal: (reason: string, error: unknown) => void;
     } | undefined;
@@ -67,9 +72,10 @@ function origin(t: TestContext) {
       close() { this.closed = true; }
     }
     const scope = {
+      CoreDownloadError, CoreWasmError, hasPionJSPI: () => true,
       __APP_VERSION__: "app-version", __BUILD__: "0.1.42",
-      __APP_WASM_HASHES__: { "core.wasm": "a".repeat(64) },
-      __APP_CORE_WORD_HASHES__: { "core-words-en.txt": "b".repeat(64) },
+      __APP_WASM_HASHES__: { "core.wasm": "a".repeat(64), ...splitHashes },
+      __APP_CORE_WORD_HASHES__: { "core-words-en.txt": catalogHash },
       BUILT_AT: 1, CORE_LOCK: coreLock, CoreWordsError, createRetryableLoader, crypto: { randomUUID: () => id }, BroadcastChannel: Channel, Date, Error, setTimeout, clearTimeout, queueMicrotask, WebAssembly,
       addEventListener() {}, close() { scopeClosed = true; }, onmessage: (_event: { data: unknown }) => {},
       postMessage(message: unknown) { page.push(structuredClone(message)); },
@@ -77,6 +83,7 @@ function origin(t: TestContext) {
         boot = options;
         emit = options.emit;
         return start.promise.then(() => ({
+          warm: () => warmCalls++,
           connect: () => ++connectCalls, receive: (_client: number, message: unknown) => received.push(message),
           disconnect: (client: number) => disconnected.push(client),
           stop: async () => {
@@ -148,6 +155,7 @@ function origin(t: TestContext) {
     };
     return {
       id, sent, page, received, send, grant: () => grant(), ready: start.resolve, failStart: start.reject, disconnected, closedPostErrors,
+      get warmCalls() { return warmCalls; },
       get boot() { return boot; },
       get connectCalls() { return connectCalls; }, get stopCalls() { return stopCalls; }, get scopeClosed() { return scopeClosed; },
       grantTab, failTab: () => tab.reject(new Error("tab lock denied")), exit: tab.resolve,
@@ -189,13 +197,26 @@ function origin(t: TestContext) {
   return { locks, open, steals, tick, checkWinner, probes };
 }
 
-test("the release worker passes the app version and catalog hashes to the core", (t) => {
-  const tab = origin(t).open("a");
-  tab.grant();
-  assert.equal(tab.boot?.urls.wasmUrl, `/mbui/core.wasm?b=app-version&h=${"a".repeat(64)}`);
-  assert.equal(tab.boot?.wordHashes["core-words-en.txt"], "b".repeat(64));
-  tab.ready();
-});
+for (const split of [false, true]) {
+  test(`the release worker loads the same catalog with the ${split ? "split" : "original"} core`, async (t) => {
+    const hot = "c".repeat(64), cold = "d".repeat(64);
+    const tab = origin(t, split ? { "core.hot.wasm": hot, "core.cold.wasm": cold } : {}).open("a");
+    tab.grant();
+    const { urls, wordHashes } = tab.boot!;
+    assert.equal(urls.wasmUrl, split ? `/mbui/core.hot.wasm?b=app-version&h=${hot}` : `/mbui/core.wasm?b=app-version&h=${"a".repeat(64)}`);
+    assert.equal(urls.coldUrl, split ? `/mbui/core.cold.wasm?b=app-version&h=${cold}` : undefined);
+    assert.equal(wordHashes["core-words-en.txt"], catalogHash);
+    const bytes = await loadCoreWords("https://example.test" + urls.wasmUrl, "en", {
+      hashes: wordHashes,
+      fetch: async url => {
+        assert.equal(String(url), `https://example.test/mbui/core-words-en.txt?b=app-version&h=${catalogHash}`);
+        return new Response(catalog);
+      },
+    });
+    assert.equal(new TextDecoder().decode(bytes), catalog.slice(5));
+    tab.ready();
+  });
+}
 
 for (const phase of ["startup", "language change"]) {
   test(`a stale core catalog at ${phase} asks the page to reload once, without the raw error`, async (t) => {
@@ -308,12 +329,16 @@ test("hellos before the grant and a late hello keep one slow core and preserve m
   assert.deepEqual(b.sent.slice(before), [{ from: "b", to: "a", up: "first" }, { from: "b", to: "a", up: "second" }]);
   c.send(a.sent.at(-1));
   const sent = [a.sent.slice(), b.sent.slice(), c.sent.slice()];
+  a.post({ warmCore: true });
+  b.post({ warmCore: true });
+  assert.deepEqual([a.warmCalls, b.warmCalls], [1, 0]);
   await tick();
   assert.deepEqual([a.sent, b.sent, c.sent], sent);
   b.grant();
   b.ready();
   await settled();
   c.send(b.sent.at(-1));
+  assert.equal(b.warmCalls, 1, "the newly promoted worker must also fill its table");
   assert.deepEqual(b.page, [{ coreReady: true }, { coreHolder: "b" }, { rejoin: true }]);
   assert.deepEqual(c.page, [{ coreReady: true }, { rejoin: true }]);
   assert.deepEqual(c.sent.at(-1), { from: "c", to: "b", up: { join: true } });
@@ -809,6 +834,21 @@ test("a failed core start reports fatal once without a duplicate fault from lost
   ]);
   assert.equal(a.scopeClosed, true);
 });
+
+for (const [error, fatal] of [
+  [new CoreDownloadError("offline"), "core failed to start: Error: offline"],
+  [new CoreWasmError("bad module"), "core-wasm"],
+] as const) {
+  test(`a failed core part reports ${fatal} to the page`, async t => {
+    const a = origin(t).open("a");
+    a.grant();
+    await settled();
+    a.failStart(error);
+    await settled();
+    assert.deepEqual(a.page, [{ coreHolder: "a" }, { fatal }]);
+    assert.equal(a.scopeClosed, true);
+  });
+}
 
 test("a retired worker ignores a same-tick core lock error instead of posting fault", async (t) => {
   const { open } = origin(t);

@@ -889,7 +889,7 @@ export class CoreClient {
       return;
     }
     if (message.fatal !== undefined) {
-      if (message.fatal === "core-words") {
+      if (message.fatal === "core-words" || message.fatal === "core-wasm") {
         this.close();
         bootFailed();
         // These pages use index.html's splash instead of app.html's #boot styles.

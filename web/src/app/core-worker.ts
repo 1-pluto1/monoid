@@ -17,7 +17,7 @@ export class CoreWorker<W extends WorkerLike> {
   #current: W | null = null;
   #make: (() => W) | null = null;
   #suspended = false;
-  #wordsFailed = false;
+  #loadFailed = false;
   #handover = new Handover();
   #readyResolve: (() => void) | null = null;
   #isReady = false;
@@ -47,7 +47,7 @@ export class CoreWorker<W extends WorkerLike> {
 
   /** Start once while the page can run and hand the worker the accounts. */
   start(make: () => W): W | null {
-    if (this.#current || this.#suspended || this.#wordsFailed) return null;
+    if (this.#current || this.#suspended || this.#loadFailed) return null;
     const w = make();
     this.#make = make;
     this.#current = w;
@@ -107,9 +107,9 @@ export class CoreWorker<W extends WorkerLike> {
     }
     if (d.fatal !== undefined) {
       this.ended(from);
-      // The app retries ordinary crashes. A catalog from another release needs a new page, even on the first start.
-      if (d.fatal === "core-words") {
-        this.#wordsFailed = true;
+      // Restarting the worker cannot repair files from another release.
+      if (d.fatal === "core-words" || d.fatal === "core-wasm") {
+        this.#loadFailed = true;
         bootFailed();
         return true;
       }

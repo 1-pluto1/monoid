@@ -11,6 +11,9 @@ import { CORE_LOCK } from "./sqlite.ts";
 import { createRetryableLoader } from "../app/boot-fetch.ts";
 import { BUILT_AT } from "./built.ts";
 import { pageChannel } from "./worker-page.ts";
+import { appFile, coreWasmName } from "./wasm-assets.ts";
+import { hasPionJSPI } from "./pion-host.ts";
+import { CoreDownloadError, CoreWasmError } from "./core-split.ts";
 import { CoreWordsError } from "./pion-words.ts";
 import initIroh, * as iroh from "./iroh-pkg/stillfail_iroh_wasm.js";
 import type { WorkerFault } from "./client.ts";
@@ -22,8 +25,6 @@ declare const __BUILD__: string | null;
 /// Content hash of `/mbui/` assets (`web/vite.config.ts`, `web/build-assets.ts`).
 declare const __APP_VERSION__: string;
 declare const __APP_CORE_WORD_HASHES__: Record<string, string>;
-/// SHA-256 digests of delta-capable WASM assets (`web/vite.config.ts`, `web/build-assets.ts`).
-declare const __APP_WASM_HASHES__: Record<string, string> | undefined;
 
 // Typed by hand: the web tsconfig has the DOM lib, not the worker's.
 interface Port {
@@ -56,6 +57,7 @@ type Relayed =
   | { from: string; to: string; down: unknown };
 
 let core: PionWebCore | null = null;
+let warmRequested = false;
 let coreBornAt = 0;
 let coreStop: (() => Promise<void>) | null = null;
 let dead = false;
@@ -123,8 +125,9 @@ function fatal(reason: string, error?: unknown): void {
   dead = true;
   closeProbe();
   console.error("still.fail core: fatal:", reason);
-  // Keep the URL and hash diagnostic in the worker. The page offers a localized reload, even before the app runs.
-  toPage({ fatal: error instanceof CoreWordsError ? "core-words" : reason });
+  // A bad catalog or module needs a fresh page. Interrupted downloads still retry.
+  const badModule = error instanceof CoreWasmError && !(error instanceof CoreDownloadError);
+  toPage({ fatal: error instanceof CoreWordsError ? "core-words" : badModule ? "core-wasm" : reason });
   closeWorker();
 }
 
@@ -182,6 +185,11 @@ const loadIroh = createRetryableLoader(() => initIroh().then(() => iroh));
 scope.onmessage = (event) => {
   const data: unknown = event.data;
   if (dead) return;
+  if ((data as { warmCore?: unknown } | null)?.warmCore === true) {
+    warmRequested = true;
+    core?.warm?.();
+    return;
+  }
   if (core !== null) return local(data);
   if (holding || leader === null) {
     queued.push(data);
@@ -488,10 +496,10 @@ type PionBootConfig = PionCoreUrls & { dir?: string; origin?: string };
 
 function defaultPionUrls(): PionCoreUrls {
   const version = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : String(BUILT_AT);
-  const rawHash = typeof __APP_WASM_HASHES__ === "object" && __APP_WASM_HASHES__ !== null ? __APP_WASM_HASHES__["core.wasm"] : undefined;
-  const coreHash = typeof rawHash === "string" && /^[0-9a-f]{64}$/.test(rawHash) ? rawHash : null;
+  const name = coreWasmName(hasPionJSPI());
   return {
-    wasmUrl: coreHash !== null ? `/mbui/core.wasm?b=${version}&h=${coreHash}` : `/mbui/core.wasm?b=${version}`,
+    wasmUrl: appFile(name, version),
+    ...(name === "core.hot.wasm" ? { coldUrl: appFile("core.cold.wasm", version) } : {}),
     rtUrl: `/mbui/pion_wasm_rt.mjs?b=${version}`,
   };
 }
@@ -538,14 +546,14 @@ async function lead(): Promise<void> {
       testChannel,
       loadIroh: loadIroh as never,
       onFatal: (reason, error) => {
-        if (!dead && !(error instanceof CoreWordsError)) fault(error);
+        if (!dead && !(error instanceof CoreWasmError) && !(error instanceof CoreWordsError)) fault(error);
         fatal(reason, error);
       },
       onReport: fault,
       onProgress: (loaded, total) => {
         if (!dead) toPage({ bootProgress: { loaded, total } });
       },
-      urls: { wasmUrl: pion.wasmUrl, rtUrl: pion.rtUrl },
+      urls: pion,
       ...(!import.meta.env.DEV ? { wordHashes: __APP_CORE_WORD_HASHES__ } : {}),
       build,
       builtAt,
@@ -569,6 +577,7 @@ async function lead(): Promise<void> {
   if (dead) return;
   coreBornAt = Date.now();
   core = running;
+  if (warmRequested) running.warm?.(); // A follower can take over after its page went idle.
   leader = tab;
   relay.postMessage({ leader: tab } satisfies Relayed);
   if (followed) {
