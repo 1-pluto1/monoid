@@ -16,12 +16,72 @@ fn own_join(sep : String, a : String, b : String) -> String {
   if a.ends_with(sep) { a + b } else { a + sep + b }
 }
 
+fn node_dir_ver(name : String) -> String {
+  let body = if name.starts_with("node-v") { name.slice(6, name.length()) } else { name }
+  let dash = body.index_of("-")
+  if dash >= 0 { body.slice(0, dash) } else { body }
+}
+
 fn own_sort_desc(items : Array[String]) -> Unit {
   let n = items.length()
   for i in 1..<n {
     let key = items[i]
+    let key_ver = node_dir_ver(key)
     let mut j = i - 1
-    while j >= 0 && items[j] < key {
+    while j >= 0 {
+      let cmp = compare_versions(node_dir_ver(items[j]), key_ver)
+      if cmp < 0 || (cmp == 0 && items[j] < key) {
+        items[j + 1] = items[j]
+        j = j - 1
+      } else {
+        break
+      }
+    }
+    items[j + 1] = key
+  }
+}
+
+fn parse_own_node_dir(name : String, os : String) -> Option[(String, String)] {
+  let os_slug = match os {
+    "win32" => "win"
+    "darwin" => "darwin"
+    "linux" => "linux"
+    _ => return None
+  }
+  if !name.starts_with("node-v") { return None }
+  let rest = name.slice(6, name.length())
+  let suf_x64 = "-" + os_slug + "-x64"
+  let suf_arm64 = "-" + os_slug + "-arm64"
+  let (ver, dir_arch) = if rest.ends_with(suf_x64) {
+    (rest.slice(0, rest.length() - suf_x64.length()), "x64")
+  } else if rest.ends_with(suf_arm64) {
+    (rest.slice(0, rest.length() - suf_arm64.length()), "arm64")
+  } else {
+    return None
+  }
+  let parts = ver.split(".")
+  if parts.length() != 3 { return None }
+  for p in parts {
+    if !is_digits(p) { return None }
+  }
+  Some((ver, dir_arch))
+}
+
+fn own_node_exec_less(a : (String, String, String), b : (String, String, String), arch : String) -> Bool {
+  let a_match = a.2 == arch
+  let b_match = b.2 == arch
+  if a_match != b_match { return !a_match }
+  let cmp = compare_versions(a.1, b.1)
+  if cmp != 0 { return cmp < 0 }
+  a.0 < b.0
+}
+
+fn own_sort_exec_desc(items : Array[(String, String, String)], arch : String) -> Unit {
+  let n = items.length()
+  for i in 1..<n {
+    let key = items[i]
+    let mut j = i - 1
+    while j >= 0 && own_node_exec_less(items[j], key, arch) {
       items[j + 1] = items[j]
       j = j - 1
     }
@@ -114,6 +174,48 @@ pub fn own_node_bins_in(data : String, os : String, arch : String) -> Array[Stri
     if station_sys::stat_raw(npm).is_some() { out.push(bin) }
   }
   out
+}
+
+fn own_node_exec_with(
+  data : String,
+  os : String,
+  arch : String,
+  read_dir_fn : (String) -> Option[Array[String]],
+  stat_fn : (String) -> Option[String],
+  is_exec_fn : (String) -> Bool,
+) -> Option[String] {
+  if data == "" || (arch != "arm64" && arch != "x64") { return None }
+  if os != "darwin" && os != "linux" && os != "win32" { return None }
+  let sep = own_sep(os)
+  let home = own_join(sep, data, "node")
+  let raw = match read_dir_fn(home) { Some(xs) => xs; None => return None }
+  let entries : Array[(String, String, String)] = []
+  for n in raw {
+    match parse_own_node_dir(n, os) {
+      Some((ver, dir_arch)) => entries.push((n, ver, dir_arch))
+      None => ()
+    }
+  }
+  own_sort_exec_desc(entries, arch)
+  let bin_sub = if os == "win32" { "" } else { "bin" }
+  let exe_name = if os == "win32" { "node.exe" } else { "node" }
+  for entry in entries {
+    let at = own_join(sep, home, entry.0)
+    let bin = own_join(sep, at, bin_sub)
+    let exe = own_join(sep, bin, exe_name)
+    match stat_fn(exe) {
+      Some(st) if st.starts_with("file|") && (os == "win32" || is_exec_fn(exe)) => return Some(exe)
+      _ => ()
+    }
+  }
+  None
+}
+
+/// Returns the newest installed station-owned Node executable under `<data>/node/node-v*`
+/// (`bin/node` on POSIX, requiring execute permission; `node.exe` on Windows) without requiring `npm`.
+/// Only exact `node-v<maj>.<min>.<pat>-<os_slug>-<x64|arm64>` directories are accepted, preferring `arch`.
+pub fn own_node_exec_in(data : String, os : String, arch : String) -> Option[String] {
+  own_node_exec_with(data, os, arch, station_sys::read_dir, station_sys::stat_raw, station_sys::is_executable)
 }
 
 fn merge_own_node_bins(path : String, data : String, bins : Array[String], os : String) -> String {
