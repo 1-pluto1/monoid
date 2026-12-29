@@ -2,7 +2,14 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign as nodeSign } from "node:crypto";
 import test from "node:test";
-import { entryHash, signedBytes as lockSignedBytes, type Entry } from "../../shared/lock.ts";
+import {
+  entryHash,
+  PERSON_RECOVERY_GENESIS_TAG,
+  personChain,
+  personRecoveryGenesisDigest,
+  signedBytes as lockSignedBytes,
+  type Entry,
+} from "../../shared/lock.ts";
 import { signedBytes as rigSignedBytes, type RevokeBody, type Signed } from "../../shared/rig-form.ts";
 import {
   coordinatePersonal,
@@ -26,6 +33,10 @@ function edKey() {
   };
 }
 type EdKey = ReturnType<typeof edKey>;
+
+function signTagged(by: EdKey, tag: string, digest: string): string {
+  return by.sign(Buffer.concat([Buffer.from(`${tag}\0`), Buffer.from(digest, "hex")]));
+}
 
 function personalEntry(sub: string, by: EdKey, seq: number, prev: string | null, kind: string, body: unknown): PersonalEntry {
   const e = { v: 1 as const, ws: `person:${sub}`, seq, prev, at: 1000 + seq, kind, body };
@@ -132,21 +143,27 @@ test("rig_revoke rejects empty or non-array brought chains instead of falling ba
   });
 });
 
-test("resolveAnchoredOwnerKeys refuses forks that un-retire a retired root or add new devices onto an archived replaced root", async () => {
+test("resolveAnchoredOwnerKeys matches chain selection on active retired forks and rejects recovery or archived retires", async () => {
   const sub = "u-retire-fork";
   const k1 = edKey();
   const k2 = edKey();
   const kNew = edKey();
+  const rec = edKey();
   const g1 = personalEntry(sub, k1, 0, null, "genesis", {
     sub,
     device: { key: k1.id, id: "11".repeat(32), label: "old-phone" },
+    recovery_pub: {
+      pub: rec.id,
+      sig: signTagged(rec, PERSON_RECOVERY_GENESIS_TAG, personRecoveryGenesisDigest(sub, k1.id, rec.id)),
+    },
   });
   const g1Hash = entryHash(g1 as unknown as Entry);
   const retireG1 = personalEntry(sub, k1, 1, g1Hash, "chain.retire", { by: "device" });
+  const recRetireG1 = personalEntry(sub, rec, 1, g1Hash, "chain.retire", { by: "recovery" });
   const forkAddK2 = personalEntry(sub, k1, 1, g1Hash, "device", {
     key: k2.id,
     id: "22".repeat(32),
-    label: "smuggled-laptop",
+    label: "laptop",
   });
   const g2 = personalEntry(sub, kNew, 0, null, "genesis", {
     sub,
@@ -154,18 +171,39 @@ test("resolveAnchoredOwnerKeys refuses forks that un-retire a retired root or ad
   });
   const g2Hash = entryHash(g2 as unknown as Entry);
 
-  // 1. Active chain on Account DO is retired ([g1, retireG1]): brought fork [g1, forkAddK2] must NOT un-retire it.
-  const retiredActiveReader = {
+  // 1. Active chain has a device-signed chain.retire (weight 0): a sibling normal device entry (weight 1) wins via
+  //    personChain, matching station chain selection, while a stale prefix that stays retired is still rejected.
+  const deviceRetiredActiveReader = {
     async personalLockState() {
       return { head: { genesis: g1Hash }, entries: [g1, retireG1] };
     },
   };
-  assert.deepEqual(await resolveAnchoredOwnerKeys(retiredActiveReader, sub, [g1, forkAddK2]), {
+  const allActive = [g1, retireG1, forkAddK2] as unknown as Entry[];
+  const expectedWin = personChain(allActive, g1Hash).at.map((i) => allActive[i]!);
+  const activeForkRes = await resolveAnchoredOwnerKeys(deviceRetiredActiveReader, sub, [g1, forkAddK2]);
+  assert.equal(activeForkRes.ok, true);
+  if (activeForkRes.ok) {
+    assert.deepEqual([...activeForkRes.keys].sort(), [k1.id, k2.id].sort());
+    assert.deepEqual(activeForkRes.chainToStore, expectedWin);
+  }
+  assert.deepEqual(await resolveAnchoredOwnerKeys(deviceRetiredActiveReader, sub, [g1]), {
     ok: false,
     error: "invalid_signature",
   });
 
-  // 2. Archived retired chain ([g1, retireG1]) after replacement by g2: neither [g1] nor [g1, forkAddK2] may authorize keys.
+  // 2. Active chain has a recovery-key-signed chain.retire (weight 2, global dominance): sibling device entry loses
+  //    in personChain and is rejected.
+  const recoveryRetiredActiveReader = {
+    async personalLockState() {
+      return { head: { genesis: g1Hash }, entries: [g1, recRetireG1] };
+    },
+  };
+  assert.deepEqual(await resolveAnchoredOwnerKeys(recoveryRetiredActiveReader, sub, [g1, forkAddK2]), {
+    ok: false,
+    error: "invalid_signature",
+  });
+
+  // 3. Archived retired chain ([g1, retireG1]) after replacement by g2: neither [g1] nor [g1, forkAddK2] may authorize keys.
   const retiredArchivedReader = {
     async personalLockState(root?: string) {
       if (!root) return { head: { genesis: g2Hash }, entries: [g2] };
@@ -173,12 +211,16 @@ test("resolveAnchoredOwnerKeys refuses forks that un-retire a retired root or ad
       return { head: null, entries: [] };
     },
   };
+  assert.deepEqual(await resolveAnchoredOwnerKeys(retiredArchivedReader, sub, [g1]), {
+    ok: false,
+    error: "invalid_signature",
+  });
   assert.deepEqual(await resolveAnchoredOwnerKeys(retiredArchivedReader, sub, [g1, forkAddK2]), {
     ok: false,
     error: "invalid_signature",
   });
 
-  // 3. Unretired archived replaced root ([g1]) still allows existing key k1 with [g1],
+  // 4. Unretired archived replaced root ([g1]) still allows existing key k1 with [g1],
   //    but refuses a brought chain [g1, forkAddK2] that adds a brand-new device k2 onto the replaced root.
   const replacedUnretiredReader = {
     async personalLockState(root?: string) {

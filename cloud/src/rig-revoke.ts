@@ -140,7 +140,9 @@ function sanitizePersonalEntry(raw: unknown): Entry | null {
  * Resolves the authoritative set of active signing keys for `owner` anchored strictly to `owner`'s Account DO
  * personal-lock root(s). An optional `broughtChain` is accepted only when its seq-0 genesis already exists in
  * Account DO (as the active root or an archived unretired root) and it reconciles with the anchored chain without
- * dropping any revocation (`preservesRevocations`), un-retiring a retired chain, or adding new devices to an archived root.
+ * dropping any revocation (`preservesRevocations`) or adding new devices to an archived root. Archived retired
+ * roots are rejected before chain selection; on the active root, `personChain` selects the winning fork and rejects
+ * if the winning chain is retired.
  */
 export async function resolveAnchoredOwnerKeys(
   account: AccountLockReader,
@@ -189,7 +191,7 @@ export async function resolveAnchoredOwnerKeys(
   if (anchored === null) {
     return { ok: false, error: active.entries.length === 0 ? "no_personal_lock" : "invalid_signature" };
   }
-  if (isRetiredPersonal(anchored)) {
+  if (isArchived && isRetiredPersonal(anchored)) {
     return { ok: false, error: "invalid_signature" };
   }
 
