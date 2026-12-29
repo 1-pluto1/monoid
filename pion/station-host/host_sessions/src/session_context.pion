@@ -191,7 +191,7 @@ fn takes_words(owner : TurnOwner, key : String, run : Running) -> Bool {
 // `text` said to the turn under way as every station notice is (actor_run_events.pion `longChat`, `nextTs`): whether it was.
 fn steer_notice(owner : TurnOwner, run : Running, text : String, now_ms : Int64) -> Bool {
   owner.notices.serial += 1L
-  let said = station_notice_message(InboxNotice::{ id: owner.notices.serial, at: now_ms, text, run: "", owes: None, kept: None, held_turn: "" })
+  let said = station_notice_message(InboxNotice::{ id: owner.notices.serial, at: now_ms, text, run: "", owes: None, kept: None })
   run.steer_direct(user_line(said), now_ms, try_only=true)
 }
 

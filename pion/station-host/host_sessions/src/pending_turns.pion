@@ -458,6 +458,8 @@ fn acknowledge(db : sql_db::Db, owner : TurnOwner, key : String, run : Running, 
   let first = run.opening
   run.opening = false
   let had_read_back = owner.read_back.contains(key)
+  // (a turn begun since a person stopped the chat: notices_rest.pion)
+  if !run.compact { owner.notices.rest_over(key, turn=run.turn) }
   match run.pending {
     Some(pending) => {
       let snap_notices = owner.notices.snapshot_through(key, pending.notices_upto)
@@ -595,6 +597,7 @@ fn commit_pending_input(db : sql_db::Db, notices : InboxNotices, key : String, p
       station_store::mark_moved_note_told(t, key, at)?
       station_store::mark_left_files_told(t, key, at)?
     }
+    notices.stop_row_with(t, key)
     if pending.deliveries.length() > 0 { Ok(Some(station_store::count_pending_in_tx(t, key)?)) } else { Ok(None) }
   })? } else { None }
   // (the job runs they woke bound to the turn first, then let go of: a bind that fails leaves them waiting)
@@ -838,6 +841,8 @@ fn inbox_batches(
           None => sp_db.first("SELECT s.* FROM sessions s WHERE s.key=? AND "+INBOX_SESSION_LIVE,[base_codec::json_str(key)])?
         }
         match row {
+          // (none of them begins a turn by itself: notices_rest.pion)
+          Some(_) if !active.contains(key) && !notices.rouses(key) => ()
           Some(s) => {
             let b = InputBatch::{session:s,deliveries:[],person_marks:[],delivery_held_turns:Map::new(),messages:[],trigger:base_codec::json_null(),live_thread:base_codec::json_null(),trigger_ts:"",person:None,notices_upto:0L,hinted:Map::new(),human_texts:[],human_at:0L,commands:[],behind:[],unresolved_remote_users:[],has_deferred_human:false,deferred_marks:[]}
             b.add_notices(fresh)

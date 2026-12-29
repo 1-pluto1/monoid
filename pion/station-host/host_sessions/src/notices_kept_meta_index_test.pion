@@ -31,12 +31,12 @@ fn nkmi_plan(db : sql_db::Db, sql : String, args : Array[base_codec::Json]) -> S
 
 fn nkmi_step1_sql() -> String {
   let gone_expr = "(s.key IS NULL OR s.archived_at IS NOT NULL OR EXISTS (SELECT 1 FROM handed_over h WHERE h.session=n.session))"
-  "SELECT n.id,n.session,n.at,n.run,n.turn,n.name,n.given_at,n.written,n.tries,n.again,n.pending_call,n.held_turn," + gone_expr + " FROM station_notices n LEFT JOIN sessions s ON s.key=n.session ORDER BY n.session, n.id"
+  "SELECT n.id,n.session,n.at,n.run,n.turn,n.name,n.given_at,n.written,n.tries,n.again,n.pending_call," + gone_expr + " FROM station_notices n LEFT JOIN sessions s ON s.key=n.session ORDER BY n.session, n.id"
 }
 
 fn nkmi_old_sql() -> String {
   let gone_expr = "(s.key IS NULL OR s.archived_at IS NOT NULL OR EXISTS (SELECT 1 FROM handed_over h WHERE h.session=n.session))"
-  "SELECT n.id,n.session,n.at,n.run,CASE WHEN COALESCE(n.turn,'')='' AND NOT " + gone_expr + " THEN n.text ELSE '' END,n.turn,n.name,n.given_at,n.written,n.tries,n.again,n.pending_call,n.held_turn," + gone_expr + " FROM station_notices n LEFT JOIN sessions s ON s.key=n.session ORDER BY n.id"
+  "SELECT n.id,n.session,n.at,n.run,CASE WHEN COALESCE(n.turn,'')='' AND NOT " + gone_expr + " THEN n.text ELSE '' END,n.turn,n.name,n.given_at,n.written,n.tries,n.again,n.pending_call," + gone_expr + " FROM station_notices n LEFT JOIN sessions s ON s.key=n.session ORDER BY n.id"
 }
 
 fn nkmi_probe(path : String, sql : String) -> (Int64, Int64, Int) {
@@ -84,10 +84,6 @@ test "notices_kept_meta_index: query plans use covering index without temp sort 
   let p_del = nkmi_plan(db, "DELETE FROM station_notices WHERE session = ?1", [base_codec::json_str("live")])
   io_eprintln(w, "EQP delete: " + p_del)
   debug_assert(p_del.contains("SEARCH station_notices USING") && p_del.contains("station_notices_meta (session=?)"), "delete must search station_notices_meta by session, got: " + p_del)
-
-  let p_upd = nkmi_plan(db, "UPDATE station_notices SET held_turn=?1 WHERE session=?2 AND turn IS NULL AND at > 0 AND at <= ?3", [base_codec::json_str("t9"), base_codec::json_str("live"), sql_db::int64_to_json(2000L)])
-  io_eprintln(w, "EQP update: " + p_upd)
-  debug_assert(p_upd.contains("SEARCH station_notices USING") && p_upd.contains("station_notices_meta (session=?)"), "update must search station_notices_meta by session, got: " + p_upd)
   db.close()
 }
 
@@ -99,7 +95,6 @@ test "notices_kept_meta_index: hot-upgrade creates index once and second cold ke
   nkmi_seed_session(db, "live")
   let _ = nkl_seed_given(db, "live", "t1", "u1", "given-body", 1000L)
   let _ = nkl_seed_pending(db, "live", "pending-body", 1010L)
-  debug_assert(db.has_column("station_notices", "held_turn") is Ok(true), "precondition: held_turn present")
   debug_assert(db.has_schema("index", STATION_NOTICES_META_INDEX) is Ok(false), "precondition: index absent")
   let sv0 = match db.schema_version_i64() { Ok(v) => v; Err(e) => panic(e.message) }
 
@@ -134,50 +129,22 @@ test "notices_kept_meta_index: hot-upgrade creates index once and second cold ke
 
 test "notices_kept_meta_index: startup write lock defers index creation without blocking and save_kept reconciles after unlock" (w : World) {
   station_sys::set_world(w)
-
-  // Subcase A: legacy DB missing held_turn and missing station_notices_meta under BEGIN IMMEDIATE.
-  let dir_a = fo_temp("notices-meta-lock-noheld")
-  let path_a = dir_a + "/stillfail.db"
-  let db_a = hr_open_db(dir_a)
-  nkmi_seed_session(db_a, "live")
-  debug_assert(db_a.run("ALTER TABLE station_notices DROP COLUMN held_turn", []).is_ok(), "drop held_turn")
-  let _ = db_a.run("INSERT INTO station_notices(session,at,run,text,turn,name,given_at,written,tries,again,pending_call) VALUES('live',1000,'','legacy-msg',NULL,NULL,NULL,0,0,0,0)", [])
-  let lock_a = match sql_db::Db::attach(path_a, wait_ms=0) { Ok(d) => d; Err(e) => panic(e.message) }
-  debug_assert(lock_a.exec("BEGIN IMMEDIATE").is_ok(), "lock_a BEGIN IMMEDIATE")
-  let _ = db_a.set_busy_timeout_ms(20)
-  let na = InboxNotices::new()
-  debug_assert(na.keep_in(db_a).is_ok(), "keep_in succeeds under lock without held_turn")
-  debug_assert(!na.held_col_ready && !na.meta_index_ready, "both flags false under lock")
-  debug_assert(na.pending["live"].length() == 1 && na.pending["live"][0].text == "legacy-msg", "row loaded under lock")
-  debug_assert(db_a.has_column("station_notices", "held_turn") is Ok(false), "held_turn still absent")
-  debug_assert(db_a.has_schema("index", STATION_NOTICES_META_INDEX) is Ok(false), "index still absent")
-  let _ = lock_a.exec("ROLLBACK")
-  lock_a.close()
-  let _ = db_a.set_busy_timeout_ms(5000)
-  // Zero pending unsaved/dropped rows: save_kept must still reconcile both held_turn and the index.
-  debug_assert(na.unsaved.length() == 0 && na.dropped.length() == 0, "precondition: zero pending writes")
-  na.save_kept(due=true)
-  debug_assert(na.held_col_ready && na.meta_index_ready, "save_kept reconciled held_turn and meta index")
-  debug_assert(db_a.has_column("station_notices", "held_turn") is Ok(true), "held_turn added")
-  debug_assert(db_a.has_schema("index", STATION_NOTICES_META_INDEX) is Ok(true), "index created")
-  ws_close(dir_a, db_a)
-
-  // Subcase B: DB has held_turn, missing station_notices_meta under BEGIN IMMEDIATE.
   let dir_b = fo_temp("notices-meta-lock-noindex")
   let path_b = dir_b + "/stillfail.db"
   let db_b = hr_open_db(dir_b)
   nkmi_seed_session(db_b, "live")
-  let _ = nkl_seed_pending(db_b, "live", "with-held-msg", 1000L)
+  let _ = nkl_seed_pending(db_b, "live", "waits", 1000L)
   let lock_b = match sql_db::Db::attach(path_b, wait_ms=0) { Ok(d) => d; Err(e) => panic(e.message) }
   debug_assert(lock_b.exec("BEGIN IMMEDIATE").is_ok(), "lock_b BEGIN IMMEDIATE")
   let _ = db_b.set_busy_timeout_ms(1000)
   let t0 = clock_monotonic_us()
   let nb = InboxNotices::new()
-  debug_assert(nb.keep_in(db_b).is_ok(), "keep_in succeeds under lock with held_turn present")
+  debug_assert(nb.keep_in(db_b).is_ok(), "keep_in succeeds under lock")
   nb.ensure_meta_index(db_b, wait_ms=0)
   let elapsed_ms = (clock_monotonic_us() - t0) / 1000L
   debug_assert(elapsed_ms < 500L, "ensure_meta_index must not stall on busy_timeout, took " + elapsed_ms.to_string() + "ms")
-  debug_assert(nb.held_col_ready && !nb.meta_index_ready, "held_col_ready=true, meta_index_ready=false under lock")
+  debug_assert(nb.pending["live"].length() == 1 && nb.pending["live"][0].text == "waits", "row loaded under lock")
+  debug_assert(!nb.meta_index_ready, "meta_index_ready=false under lock")
   debug_assert(db_b.first("PRAGMA busy_timeout", []) is Ok(Some(tr)) && int_column(tr, "timeout") == 1000L, "busy_timeout restored")
   debug_assert(db_b.has_schema("index", STATION_NOTICES_META_INDEX) is Ok(false), "index still absent under lock")
   let _ = lock_b.exec("ROLLBACK")
@@ -202,14 +169,14 @@ test "notices_kept_meta_index: bidirectional rollback compatibility keeps index 
 
   // Simulate old station writing/updating/deleting directly without knowing about station_notices_meta.
   let r3 = nkl_seed_pending(db, "s2", "old-insert", 1020L)
-  debug_assert(db.run("UPDATE station_notices SET text=?1, held_turn=?2 WHERE id=?3", [base_codec::json_str("v1-updated"), base_codec::json_str("ht1"), sql_db::int64_to_json(r1)]) is Ok(1), "old update")
+  debug_assert(db.run("UPDATE station_notices SET text=?1 WHERE id=?2", [base_codec::json_str("v1-updated"), sql_db::int64_to_json(r1)]) is Ok(1), "old update")
   debug_assert(db.run("DELETE FROM station_notices WHERE id=?1", [sql_db::int64_to_json(r2)]) is Ok(1), "old delete")
   debug_assert(db.first("PRAGMA integrity_check", []) is Ok(Some(ir)) && text_column(ir, "integrity_check") == "ok", "integrity_check ok after old writes with index")
 
   let n2 = InboxNotices::new()
   debug_assert(n2.keep_in(db).is_ok(), "new station reads old-station writes")
   debug_assert(n2.given.length() == 0, "deleted given row absent")
-  debug_assert(n2.pending["live"].length() == 1 && n2.pending["live"][0].text == "v1-updated" && n2.pending["live"][0].held_turn == "ht1", "updated row matches")
+  debug_assert(n2.pending["live"].length() == 1 && n2.pending["live"][0].text == "v1-updated", "updated row matches")
   debug_assert(n2.pending["s2"].length() == 1 && n2.pending["s2"][0].text == "old-insert" && match n2.pending["s2"][0].kept { Some(k) => k.row == r3; None => false }, "inserted row matches")
 
   // Reverse direction: drop index, mutate as old station, then reopen as new station.
@@ -225,6 +192,21 @@ test "notices_kept_meta_index: bidirectional rollback compatibility keeps index 
   debug_assert(n3.given["s2"].length() == 1 && n3.given["s2"][0].text == "", "s2 given tracked lazily")
   debug_assert(db.first("PRAGMA integrity_check", []) is Ok(Some(ir2)) && text_column(ir2, "integrity_check") == "ok", "integrity_check ok after rebuild")
   db.close()
+
+  // A store as a station from before left it: a column more, which its index has too. Both stay, and the index covers the scan.
+  let of_old = notices_store()
+  debug_assert(of_old.exec("ALTER TABLE station_notices ADD COLUMN held_turn TEXT").is_ok(), "its column")
+  debug_assert(of_old.exec(STATION_NOTICES_META_DDL.replace("pending_call)", "pending_call, held_turn)")).is_ok(), "its index")
+  let r4 = nkl_seed_pending(of_old, "live", "held-by-old", 1000L)
+  debug_assert(of_old.run("UPDATE station_notices SET held_turn='ht1' WHERE id=?1", [sql_db::int64_to_json(r4)]) is Ok(1), "its mark")
+  let n4 = nk_open(of_old)
+  debug_assert(n4.meta_index_ready, "that index is taken for the one")
+  let plan = nkmi_plan(of_old, nkmi_step1_sql(), [])
+  debug_assert(plan.contains("COVERING INDEX station_notices_meta") && !plan.contains("TEMP B-TREE FOR ORDER BY"), "it covers the scan, got: " + plan)
+  debug_assert(n4.push(of_old, "live", "new", 1010L) is Ok(true), "told beside it")
+  let after = nk_open(of_old)
+  debug_assert(after.pending["live"].length() == 2 && after.pending["live"][0].text == "held-by-old" && after.pending["live"][1].text == "new", "both are kept there")
+  of_old.close()
 }
 
 test "notices_kept_meta_index: two-phase atomicity on Step 2 SQL error, SQLITE_BUSY, vanished row, >500 pending chunks, and temp view" (w : World) {
@@ -236,12 +218,12 @@ test "notices_kept_meta_index: two-phase atomicity on Step 2 SQL error, SQLITE_B
   let _ = nkl_seed_pending(db1, "live", "ok-p", 1000L)
   let _ = nkl_seed_given(db1, "live", "t1", "u1", "ok-g", 1010L)
   let _ = nkl_seed_pending(db1, "live", "bad-p", 1020L)
-  debug_assert(db1.exec("CREATE TEMP VIEW station_notices AS SELECT id,session,at,run,CASE WHEN id=3 THEN json('bad') ELSE text END AS text,turn,name,given_at,written,tries,again,pending_call,held_turn FROM main.station_notices").is_ok(), "temp view 5a")
+  debug_assert(db1.exec("CREATE TEMP VIEW station_notices AS SELECT id,session,at,run,CASE WHEN id=3 THEN json('bad') ELSE text END AS text,turn,name,given_at,written,tries,again,pending_call FROM main.station_notices").is_ok(), "temp view 5a")
   let n1 = InboxNotices::new()
   debug_assert(n1.keep_in(db1).is_err(), "5a: Step 2 SQL error surfaced")
   debug_assert(n1.pending.length() == 0 && n1.given.length() == 0, "5a: no partial rows")
   debug_assert(n1.serial == 0L && n1.kepts == 0L && n1.taken_up == 0L && n1.dropped.length() == 0, "5a: counters untouched")
-  debug_assert(n1.store.is_none() && !n1.held_col_ready && !n1.meta_index_ready, "5a: flags untouched")
+  debug_assert(n1.store.is_none() && !n1.meta_index_ready, "5a: flags untouched")
   db1.close()
 
   // 5b: SQLITE_BUSY between Step 1 and Step 2 on DELETE journal_mode DB leaves self completely untouched.
@@ -269,7 +251,7 @@ test "notices_kept_meta_index: two-phase atomicity on Step 2 SQL error, SQLITE_B
   debug_assert(res_b.is_err(), "5b: Step 2 SQLITE_BUSY surfaced")
   debug_assert(nb.pending.length() == 0 && nb.given.length() == 0, "5b: no partial rows")
   debug_assert(nb.serial == 0L && nb.kepts == 0L && nb.taken_up == 0L && nb.dropped.length() == 0, "5b: counters untouched")
-  debug_assert(nb.store.is_none() && !nb.held_col_ready && !nb.meta_index_ready, "5b: flags untouched")
+  debug_assert(nb.store.is_none() && !nb.meta_index_ready, "5b: flags untouched")
   let _ = lock_b.exec("ROLLBACK")
   lock_b.close()
   ws_close(dir_b, db_b)
@@ -331,7 +313,7 @@ test "notices_kept_meta_index: two-phase atomicity on Step 2 SQL error, SQLITE_B
   // 5e: TEMP VIEW station_notices present on unlocked DB without index still builds main.station_notices_meta cleanly.
   let db_e = notices_store()
   let _ = nkl_seed_pending(db_e, "live", "tv-ok", 3000L)
-  debug_assert(db_e.exec("CREATE TEMP VIEW station_notices AS SELECT id,session,at,run,text,turn,name,given_at,written,tries,again,pending_call,held_turn FROM main.station_notices").is_ok(), "5e temp view")
+  debug_assert(db_e.exec("CREATE TEMP VIEW station_notices AS SELECT id,session,at,run,text,turn,name,given_at,written,tries,again,pending_call FROM main.station_notices").is_ok(), "5e temp view")
   let ne = InboxNotices::new()
   debug_assert(ne.keep_in(db_e).is_ok(), "5e keep_in succeeds with temp view")
   ne.ensure_meta_index(db_e, wait_ms=0)
@@ -549,13 +531,12 @@ test "notices_kept_meta_index: cross-session n.id order preserves Vibe noticesUp
 test "notices_kept_meta_index: keep_in preserves stop_on busy handler and post-stop_off builds index" (w : World) {
   station_sys::set_world(w)
 
-  // 8a: held_turn present, index absent, stop_on armed, empty queue -> zero PRAGMA busy_timeout calls.
+  // 8a: index absent, stop_on armed, empty queue -> zero PRAGMA busy_timeout calls.
   let dir = fo_temp("notices-meta-stop-on")
   let path = dir + "/stillfail.db"
   let db = hr_open_db(dir)
   nkmi_seed_session(db, "live")
   let _ = nkl_seed_pending(db, "live", "msg-1", 1000L)
-  debug_assert(db.has_column("station_notices", "held_turn") is Ok(true), "8a precondition: held_turn present")
   debug_assert(db.has_schema("index", STATION_NOTICES_META_INDEX) is Ok(false), "8a precondition: index absent")
   debug_assert(db.set_busy_timeout_ms(5000).is_ok(), "8a set startup busy_timeout")
   let word = sql_db::stop_word()
@@ -572,11 +553,11 @@ test "notices_kept_meta_index: keep_in preserves stop_on busy handler and post-s
   debug_assert(n.keep_in(db).is_ok(), "8a keep_in succeeds with stop_on armed")
   db.set_query_observer(None)
   debug_assert(busy_calls_a[0] == 0, "8a keep_in must not touch PRAGMA busy_timeout, saw " + busy_calls_a[0].to_string())
-  debug_assert(n.held_col_ready && !n.meta_index_ready, "8a keep_in skips index creation under stop_on")
+  debug_assert(!n.meta_index_ready, "8a keep_in skips index creation under stop_on")
   debug_assert(db.has_schema("index", STATION_NOTICES_META_INDEX) is Ok(false), "8a index still absent after keep_in")
 
   // 8c: while defer_optional_ddl=true, even a real pending write via save_kept() persists without creating the index early.
-  let wake_note = InboxNotice::{ id: 99L, at: 1010L, text: "startup-wake", run: "", owes: None, kept: Some(n.kept_new()), held_turn: "" }
+  let wake_note = InboxNotice::{ id: 99L, at: 1010L, text: "startup-wake", run: "", owes: None, kept: Some(n.kept_new()) }
   n.owe_save("live", wake_note)
   debug_assert(n.unsaved.length() == 1, "8c precondition: one unsaved notice")
   n.save_kept()
@@ -591,8 +572,10 @@ test "notices_kept_meta_index: keep_in preserves stop_on busy handler and post-s
   debug_assert(lock2.exec("BEGIN IMMEDIATE").is_ok(), "lock2 BEGIN IMMEDIATE")
   let t_busy = clock_monotonic_us()
   n.ensure_meta_index(db, wait_ms=0)
+  // 8b: nor does an empty queue's save_kept wait for it, however long it may wait for what it writes.
+  n.save_kept(due=true, wait_ms=5000L)
   let busy_ms = (clock_monotonic_us() - t_busy) / 1000L
-  debug_assert(busy_ms < 500L, "ensure_meta_index(wait_ms=0) must return immediately under lock, took " + busy_ms.to_string() + "ms")
+  debug_assert(busy_ms < 500L, "ensure_meta_index and an empty queue's save_kept must return immediately under lock, took " + busy_ms.to_string() + "ms")
   debug_assert(!n.meta_index_ready && db.has_schema("index", STATION_NOTICES_META_INDEX) is Ok(false), "index deferred while locked")
   let _ = lock2.exec("ROLLBACK")
   lock2.close()
@@ -606,37 +589,4 @@ test "notices_kept_meta_index: keep_in preserves stop_on busy handler and post-s
   let plan = nkmi_plan(db, nkmi_step1_sql(), [])
   debug_assert(plan.contains("COVERING INDEX station_notices_meta"), "subsequent keep_in hits covering index: " + plan)
   ws_close(dir, db)
-
-  // 8b: held_turn missing, startup write lock held, stop_on armed, empty queue -> zero PRAGMA busy_timeout calls in keep_in,
-  // and empty-queue save_kept(wait_ms=5000) still yields immediately without consuming 5000ms for optional held_turn DDL.
-  let dir_h = fo_temp("notices-meta-empty-held-wait0")
-  let path_h = dir_h + "/stillfail.db"
-  let db_h = hr_open_db(dir_h)
-  nkmi_seed_session(db_h, "live")
-  debug_assert(db_h.run("ALTER TABLE station_notices DROP COLUMN held_turn", []).is_ok(), "8b drop held_turn")
-  debug_assert(db_h.set_busy_timeout_ms(5000).is_ok(), "8b set startup busy_timeout")
-  let word_h = sql_db::stop_word()
-  debug_assert(unsafe { db_h.stop_on(word_h) }, "8b arm stop_on")
-  let lock_h = match sql_db::Db::attach(path_h, wait_ms=0) { Ok(d) => d; Err(e) => panic(e.message) }
-  debug_assert(lock_h.exec("BEGIN IMMEDIATE").is_ok(), "8b lock_h BEGIN IMMEDIATE")
-  let busy_calls_b = [0]
-  db_h.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, _vm : Int) -> Unit {
-    if sql.contains("busy_timeout") || sql.contains("BUSY_TIMEOUT") {
-      busy_calls_b[0] += 1
-    }
-  }))
-  let nh = InboxNotices::new()
-  debug_assert(nh.keep_in(db_h).is_ok() && !nh.held_col_ready && !nh.meta_index_ready, "8b keep_in ok without held_turn under lock")
-  db_h.set_query_observer(None)
-  debug_assert(busy_calls_b[0] == 0, "8b keep_in must not touch PRAGMA busy_timeout when held_turn is missing, saw " + busy_calls_b[0].to_string())
-  debug_assert(db_h.stop_off(), "8b stop_off releases startup stop word cleanly")
-
-  let t_h = clock_monotonic_us()
-  nh.save_kept(due=true, wait_ms=5000L)
-  let h_ms = (clock_monotonic_us() - t_h) / 1000L
-  debug_assert(h_ms < 500L, "8b empty-queue save_kept must not consume 5000ms wait_ms for held_turn DDL, took " + h_ms.to_string() + "ms")
-  debug_assert(!nh.held_col_ready && !nh.meta_index_ready, "8b both remain deferred while locked")
-  let _ = lock_h.exec("ROLLBACK")
-  lock_h.close()
-  ws_close(dir_h, db_h)
 }
