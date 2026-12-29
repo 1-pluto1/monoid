@@ -386,6 +386,10 @@ export class WasmSql implements Sql {
     if (this.#closed) throw new SqlError("database is closed", "other");
   }
 
+  #ensureNotPreempted(): void {
+    if (this.#stepOut !== null) throw new SqlOutOfBudget(this.#stepOut);
+  }
+
   /// What is kept of `sql`, made the most recent; `prepare`: with its statement prepared (reading the schema, so a damaged
   /// file fails here first), failing as SqlError without evicting kept statements.
   #keep(sql: string, prepare: boolean): Kept {
@@ -457,7 +461,7 @@ export class WasmSql implements Sql {
   /// A statement begins: refused once its step ran out, the database's cache misses read the first time, `armed`
   /// armed when it is the statement's own (a step's is armed already). `#end` or `#fail` measures it.
   #begin(armed: Armed | null): void {
-    if (this.#stepOut !== null) throw new SqlOutOfBudget(this.#stepOut);
+    this.#ensureNotPreempted();
     const capi = this.#capi;
     if (capi && this.#misses < 0) this.#misses = capi.cacheMisses(this.#db.pointer!);
     const t0 = performance.now();
@@ -543,7 +547,7 @@ export class WasmSql implements Sql {
 
   #exec(armed: Armed | null, sql: string): void {
     this.#ensureOpen();
-    if (this.#stepOut !== null) throw new SqlOutOfBudget(this.#stepOut);
+    this.#ensureNotPreempted();
     const { print, entry } = this.#keep(sql, false);
     if (entry) this.entryGeneration++;
     this.#writes = true;
@@ -567,7 +571,7 @@ export class WasmSql implements Sql {
   /// `run` under `armed` (the step's, a call's own, or none), measured.
   #run(armed: Armed | null, sql: string, params: readonly SqlValue[]): number {
     this.#ensureOpen();
-    if (this.#stepOut !== null) throw new SqlOutOfBudget(this.#stepOut);
+    this.#ensureNotPreempted();
     const k = this.#keep(sql, true);
     if (k.entry) this.entryGeneration++;
     this.#writes = true;
@@ -597,7 +601,7 @@ export class WasmSql implements Sql {
   /// `all` under `armed` (the step's, a call's own, or none), measured.
   #all(armed: Armed | null, sql: string, params: readonly SqlValue[]): SqlRow[] {
     this.#ensureOpen();
-    if (this.#stepOut !== null) throw new SqlOutOfBudget(this.#stepOut);
+    this.#ensureNotPreempted();
     this.#writes = false;
     const { stmt, print } = this.#keep(sql, true);
     const s = stmt!;
@@ -646,7 +650,7 @@ export class WasmSql implements Sql {
     this.#ensureOpen();
     const cells = this.#capi?.cells;
     if (cells === undefined) throw new SqlError("no operation sql.all.bin", "other");
-    if (this.#stepOut !== null) throw new SqlOutOfBudget(this.#stepOut);
+    this.#ensureNotPreempted();
     this.#writes = false;
     const { stmt, print } = this.#keep(sql, true);
     const s = stmt!;
@@ -692,7 +696,8 @@ export class WasmSql implements Sql {
   #refusal(sql: string, write: boolean): string | null {
     if (this.#capi === undefined) return "no_budgets";
     if (this.#step !== null || this.#stepOut !== null) return "step_open";
-    const print = this.#keep(sql, false).print;
+    // Read the cached print without mutating the LRU or evicting live statements before prepare succeeds.
+    const print = this.#kept.get(sql)?.print ?? printOf(sql);
     if (print.multi) return "multiple_statements";
     if (!this.#capi.autocommit(this.#db.pointer!)) {
       if (write || !print.select) return "in_transaction";

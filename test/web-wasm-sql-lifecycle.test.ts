@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { SqlError, SqlOutOfBudget } from "../client/host-sql.ts";
 import { SqlMeter } from "../web/src/core/sql-meter.ts";
-import { type WasmDb, type WasmStmt, WasmSql, wasmCapiOf } from "../web/src/core/wasm-sql.ts";
+import { type WasmCapi, type WasmDb, type WasmStmt, WasmSql, wasmCapiOf } from "../web/src/core/wasm-sql.ts";
 
 const sqlite3 = await (await import("@sqlite.org/sqlite-wasm")).default();
 const capi = wasmCapiOf(sqlite3);
@@ -105,6 +105,111 @@ test("failed statement preparation neither evicts live cached statements nor ins
     // Re-running the oldest valid statement must hit the cache without re-preparing.
     sql.all("SELECT 0");
     assert.equal(prepared, 256);
+  } finally {
+    sql.close();
+  }
+});
+
+test("budgeted *Within calls with failing prepare or refusals do not evict or reorder a full 256-entry LRU cache", () => {
+  let prepared = 0;
+  let inTx = false;
+  const finalizedStmts: string[] = [];
+  let nextPtr = 10;
+  const fakeDb: WasmDb = {
+    pointer: 1,
+    exec() {},
+    changes: () => 0,
+    close() {},
+    prepare(query: string): WasmStmt {
+      if (query.startsWith("BAD ") || query.startsWith("SELECT BAD ")) {
+        throw new Error("syntax error near BAD");
+      }
+      prepared++;
+      const pointer = nextPtr++;
+      return {
+        pointer,
+        bind() {
+          return this;
+        },
+        step: () => false,
+        get: () => [],
+        reset() {
+          return this;
+        },
+        finalize() {
+          finalizedStmts.push(query);
+        },
+      };
+    },
+  };
+  const fakeCapi: WasmCapi = {
+    progressHandler() {},
+    stmtStatus: () => 0,
+    cacheMisses: () => 0,
+    stmtReadonly: () => true,
+    autocommit: () => !inTx,
+    cells: {
+      count: () => 0,
+      type: () => 5,
+      int64: () => 0n,
+      double: () => 0,
+      text: () => 0,
+      blob: () => 0,
+      bytes: () => 0,
+      heap: () => new Uint8Array(0),
+    },
+  };
+
+  const budget = { steps: 1000 };
+  const sql = new WasmSql(fakeDb, fakeCapi, new SqlMeter());
+  try {
+    // Fill all 256 LRU slots with valid prepared statements.
+    for (let i = 0; i < 256; i++) {
+      assert.deepEqual(sql.allWithin(budget, `SELECT ${i}`), { done: [] });
+    }
+    assert.equal(prepared, 256);
+    assert.deepEqual(finalizedStmts, []);
+
+    // Failing prepares through allWithin, runWithin, and allBinWithin must not evict live statements.
+    for (let i = 0; i < 20; i++) {
+      assert.throws(() => sql.allWithin(budget, `BAD ${i}`), (err: unknown) => err instanceof SqlError);
+      assert.throws(() => sql.runWithin(budget, `BAD ${i} RUN`), (err: unknown) => err instanceof SqlError);
+      assert.throws(() => sql.allBinWithin(budget, `BAD ${i} BIN`), (err: unknown) => err instanceof SqlError);
+    }
+    assert.deepEqual(finalizedStmts, []);
+
+    // Multi-statement refusals must not evict live statements.
+    for (const q of ["SELECT 1; SELECT 2", "SELECT 3; SELECT 4"]) {
+      assert.deepEqual(sql.allWithin(budget, q), { refused: "multiple_statements" });
+      assert.deepEqual(sql.runWithin(budget, q), { refused: "multiple_statements" });
+      assert.deepEqual(sql.allBinWithin(budget, q), { refused: "multiple_statements" });
+      assert.deepEqual(sql.execWithin(budget, q), { refused: "multiple_statements" });
+    }
+    assert.deepEqual(finalizedStmts, []);
+
+    // Inside a transaction, failing readonly SELECT prepares and write refusals must not evict or reorder entries.
+    inTx = true;
+    for (let i = 0; i < 10; i++) {
+      assert.throws(() => sql.allWithin(budget, `SELECT BAD ${i}`), (err: unknown) => err instanceof SqlError);
+    }
+    assert.deepEqual(sql.runWithin(budget, "SELECT 0"), { refused: "in_transaction" });
+    assert.deepEqual(finalizedStmts, []);
+    inTx = false;
+
+    // Every original entry must still be cached (no evictions or null-stmt replacements).
+    for (let i = 0; i < 256; i++) {
+      assert.deepEqual(sql.allWithin(budget, `SELECT ${i}`), { done: [] });
+    }
+    assert.equal(prepared, 256);
+    assert.deepEqual(finalizedStmts, []);
+
+    // Re-checking refusal on SELECT 0 must leave it as the oldest entry so the 257th statement evicts SELECT 0.
+    inTx = true;
+    assert.deepEqual(sql.runWithin(budget, "SELECT 0"), { refused: "in_transaction" });
+    inTx = false;
+    assert.deepEqual(sql.allWithin(budget, "SELECT 256"), { done: [] });
+    assert.equal(prepared, 257);
+    assert.deepEqual(finalizedStmts, ["SELECT 0"]);
   } finally {
     sql.close();
   }
